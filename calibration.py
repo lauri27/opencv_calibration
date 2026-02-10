@@ -1,33 +1,29 @@
-# calibration.py
-# OpenCV fisheye calibration (robust) + smart detector ala py-OCamCalib
-# + auto-orient grid + auto-prune + greedy grow (add-back)
-
 import sys, glob, json
 from pathlib import Path
 import cv2
 import numpy as np
 
 # =======================
-# KONFIGURASI
+# configuration
 # =======================
-CHECKERBOARD            = (6, 6)        # (cols, rows) = jumlah inner-corners
-SQUARE_SIZE             = 25.0          # satuan bebas (mm), yang penting konsisten
+CHECKERBOARD            = (6, 6)
+SQUARE_SIZE             = 25.0
 IMAGE_DIR               = r"D:/hafiqi_work/opencv_calib/captures"
 IMAGE_EXT               = "png"
 MODEL_NAME              = "etaniya_vr220"
 
 # Seleksi & init
-MIN_VIEWS_FOR_INIT      = 16            # minimal view "sehat"
-INIT_PICK               = 16            # subset awal untuk Stage-1
-AREA_RATIO_MIN          = 0.02          # batas minimum luas bbox / luas frame
-HOMOGRAPHY_COND_MAX     = 1e5           # semakin kecil semakin ketat
-SAVE_JSON_ONLY_IF_VIEWS = 15            # jangan simpan kalau kept < ini
+MIN_VIEWS_FOR_INIT      = 16
+INIT_PICK               = 16
+AREA_RATIO_MIN          = 0.02
+HOMOGRAPHY_COND_MAX     = 1e5
+SAVE_JSON_ONLY_IF_VIEWS = 15
 
 # Debug / Output tambahan
 SAVE_DEBUG_ORDER_IMAGES = True
 MAX_DEBUG_ORDER_SAVES   = 3
-SAVE_REPROJ_OVERLAYS    = False         # set True untuk simpan _reproj_*.png
-ACCEPT_INCREASE         = 0.0          # grow: toleransi kenaikan RMS maksimal 5%
+SAVE_REPROJ_OVERLAYS    = False
+ACCEPT_INCREASE         = 0.0
 
 # =======================
 # UTIL & HELPER
