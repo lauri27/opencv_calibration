@@ -1,187 +1,397 @@
-# multicam_3cams_snapshot.py
 import cv2
 import time
 import threading
-import os
-from datetime import datetime
-import numpy as np
 import platform
+import numpy as np
+import os
+import glob
 
 # ================== USER CONFIG ==================
-CAM_INDEXES = [0, 1, 2]          # ganti sesuai index kamera di komputermu
-REQ_SIZE   = (1280, 720)        # (width, height) -> contoh: (1280, 720). Biarkan (None,None) untuk default
-OUTPUT_DIR = "snapshots_3cams"  # folder simpan hasil
-PREVIEW_CELL = (8000, 6000)        # ukuran tiap sel saat mosaic preview
-WINDOW_NAME = "MultiCam Preview (3 cams) - [s]=snapshot  [q]=quit"
+REQ_W, REQ_H = 2592, 1944    # Request full 8K resolution
+DISPLAY_CELL = (400, 300)    # Preview size per camera in mosaic
+SHOW_GRID = True
+WINDOW_NAME = "MultiCam"
+
+TARGET_FPS = 15
+VIDEO_DIR = "records"
+VIDEO_EXT = ".mp4"
+VIDEO_CODEC = "mp4v"
 # =================================================
 
 def pick_backend():
     sys = platform.system().lower()
     if sys == "windows":
-        return cv2.CAP_DSHOW  # lebih stabil di Windows
+        return cv2.CAP_DSHOW
     elif sys == "linux":
         return cv2.CAP_V4L2
     else:
         return 0
 
-class CameraWorker(threading.Thread):
-    def __init__(self, cam_id, req_size=(None, None), backend=0):
-        super().__init__(daemon=True)
-        self.cam_id = cam_id
-        self.req_size = req_size
+def set_fourcc(cap, fourcc_str):
+    fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
+    cap.set(cv2.CAP_PROP_FOURCC, fourcc)
+    return int(cap.get(cv2.CAP_PROP_FOURCC)) == fourcc
+
+def _probe_source(src, backend, req_w, req_h, try_mjpg=True, timeout=2.0):
+    cap = cv2.VideoCapture(src, backend) if isinstance(src, int) and backend else cv2.VideoCapture(src)
+    if not cap.isOpened():
+        return (False, 0, 0, "open_fail")
+
+    note = []
+    if try_mjpg:
+        if set_fourcc(cap, "MJPG"):
+            note.append("MJPG")
+        else:
+            note.append("default_fmt")
+
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  req_w)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, req_h)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+    got_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    got_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    t0 = time.time()
+    ok_read = False
+    while time.time() - t0 < timeout:
+        ok, frame = cap.read()
+        if ok and frame is not None:
+            ok_read = True
+            break
+        time.sleep(0.02)
+
+    cap.release()
+    if not ok_read:
+        return (False, got_w, got_h, "no_frames")
+
+    return (True, got_w, got_h, "+".join(note))
+
+def discover_cameras(target_count=4, req_w=REQ_W, req_h=REQ_H, max_index=20):
+    backend = pick_backend()
+    sys = platform.system().lower()
+    candidates = []
+
+    if sys == "linux":
+        by_id = sorted(glob.glob("/dev/v4l/by-id/*"))
+        candidates.extend(by_id)
+        devs = [f"/dev/video{i}" for i in range(max_index+1)]
+        for d in devs:
+            if d not in candidates and os.path.exists(d):
+                candidates.append(d)
+    else:
+        candidates = list(range(0, max_index + 1))
+
+    found = []
+    print(f"[DISCOVER] Probing up to {len(candidates)} candidates for {req_w}x{req_h}...")
+    for src in candidates:
+        ok, got_w, got_h, note = _probe_source(src, backend, req_w, req_h)
+        if ok:
+            if got_w == req_w and got_h == req_h:
+                print(f"[DISCOVER] OK {src}: {got_w}x{got_h} ({note})")
+                found.append(src)
+            else:
+                if got_w >= 7000 and got_h >= 5000:
+                    print(f"[DISCOVER] WARN {src}: got {got_w}x{got_h} (requested {req_w}x{req_h}) -> keeping")
+                    found.append(src)
+                else:
+                    print(f"[DISCOVER] SKIP {src}: got {got_w}x{got_h} (too small)")
+        if len(found) >= target_count:
+            break
+
+    if not found:
+        print("[DISCOVER] No suitable cameras found.")
+    else:
+        print(f"[DISCOVER] Selected sources: {found}")
+    return found[:target_count]
+
+class CameraReader:
+    def __init__(self, src, name, width, height, backend):
+        self.src = src
+        self.name = name
+        self.req_w = width
+        self.req_h = height
         self.backend = backend
+
         self.cap = None
-        self.frame = None
-        self.running = threading.Event()
-        self.running.set()
+        self.thread = None
+        self.stop_event = threading.Event()
         self.lock = threading.Lock()
+        self.frame = None
         self.ok = False
-        self.last_ts = 0.0
-        self.fps = 0.0
+
+        # For FPS measurement
+        self.frame_count = 0
+        self.t0 = time.time()
+        self.measured_fps = 0.0
 
     def open(self):
-        self.cap = cv2.VideoCapture(self.cam_id, self.backend)
+        if isinstance(self.src, int) and self.backend:
+            self.cap = cv2.VideoCapture(self.src, self.backend)
+        else:
+            self.cap = cv2.VideoCapture(self.src)
+
         if not self.cap.isOpened():
+            print(f"[{self.name}] ERROR: cannot open source: {self.src}")
             return False
-        w, h = self.req_size
-        if w and h:
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH,  w)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-        # (opsional) set FPS/exposure di sini jika perlu
+
+        if set_fourcc(self.cap, "MJPG"):
+            print(f"[{self.name}] Using MJPG")
+        else:
+            print(f"[{self.name}] Using default format (no MJPG support)")
+
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH,  self.req_w)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.req_h)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        got_w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        got_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        print(f"[{self.name}] Resolution: {got_w}x{got_h}")
+
+        self.ok = True
         return True
 
-    def run(self):
-        if not self.open():
-            print(f"[ERR] Gagal membuka kamera index {self.cam_id}")
-            self.ok = False
-            return
-        self.ok = True
-        t_prev = time.time()
-        while self.running.is_set():
-            ok, frm = self.cap.read()
-            t_now = time.time()
+    def start(self):
+        if not self.ok and not self.open():
+            return False
+        self.thread = threading.Thread(target=self._reader, daemon=True, name=f"{self.name}-reader")
+        self.thread.start()
+        return True
+
+    def _reader(self):
+        print(f"[{self.name}] reader thread started: "
+              f"name={threading.current_thread().name}, ident={threading.get_ident()}")
+        while not self.stop_event.is_set():
+            ok, frame = self.cap.read()
             if not ok:
+                print(f"[{self.name}] WARN: read() failed; retrying...")
                 time.sleep(0.01)
                 continue
-            # hitung fps sederhana
-            dt = t_now - t_prev
-            if dt > 0:
-                self.fps = 1.0 / dt
-            t_prev = t_now
-            with self.lock:
-                self.frame = frm
-                self.last_ts = t_now
-        # cleanup
-        self.cap.release()
 
-    def get_latest(self):
+            with self.lock:
+                self.frame = frame
+                self.frame_count += 1
+
+            now = time.time()
+            if now - self.t0 >= 2.0:
+                self.measured_fps = self.frame_count / (now - self.t0)
+                print(f"[{self.name}] ~{self.measured_fps:.1f} FPS")
+                self.frame_count = 0
+                self.t0 = now
+
+    def get_frame(self):
         with self.lock:
-            return (None if self.frame is None else self.frame.copy(),
-                    self.last_ts,
-                    self.fps)
+            return self.frame
 
     def stop(self):
-        self.running.clear()
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=1.0)
+        if self.cap is not None:
+            self.cap.release()
 
-def ensure_dir(path):
-    os.makedirs(path, exist_ok=True)
+# def make_grid(frames, cell_size, recording=False):
+#     w, h = cell_size
+#     cells = []
+#     for f in frames:
+#         if f is None:
+#             cells.append(np.zeros((h, w, 3), dtype=np.uint8))
+#         else:
+#             cells.append(cv2.resize(f, (w, h)))
+#     while len(cells) < 4:
+#         cells.append(np.zeros((h, w, 3), dtype=np.uint8))
+#     top = np.hstack([cells[0], cells[1]])
+#     bot = np.hstack([cells[2], cells[3]])
+#     grid = np.vstack([top, bot])
+#
+#     if recording:
+#         cv2.putText(grid, "REC",
+#                     (10, 30),
+#                     cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2, cv2.LINE_AA)
+#         # red dot will blink
+#         t = int(time.time() * 2) % 2  # blink
+#         if t == 1:
+#             cv2.circle(grid, (90, 22), 8, (0, 0, 255), -1)
+#     return grid
 
-def put_text_bottom_left(img, text):
-    if img is None:
-        return img
-    out = img.copy()
-    cv2.putText(out, text, (10, out.shape[0]-10),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,255), 2, cv2.LINE_AA)
-    return out
-
-def make_mosaic(frames, cell_wh):
-    """frames: list of BGR images or None; cell_wh=(w,h) target size per cell.
-       Layout 2x2: [0,1; 2, info]"""
-    w, h = cell_wh
+def make_grid(frames, cell_size, centers=None, recording=False):
+    w, h = cell_size
     cells = []
-    for i in range(3):
-        f = frames[i]
+
+    # Default centers if none are provided
+    if centers is None:
+        centers = [(w // 2, h // 2)] * len(frames)  # Default to center of each frame if no input
+
+    for i, f in enumerate(frames):
         if f is None:
-            canvas = np.zeros((h, w, 3), dtype=np.uint8)
-            txt = f"Cam{i} (no frame)"
-            cv2.putText(canvas, txt, (20, h//2),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,255), 2, cv2.LINE_AA)
+            cells.append(np.zeros((h, w, 3), dtype=np.uint8))
         else:
-            canvas = cv2.resize(f, (w, h))
-        cells.append(canvas)
+            # Use the provided center_x and center_y for each frame
+            # center_x, center_y = centers[i]  # centers is a list of tuples (center_x, center_y)
 
-    # panel info
-    info = np.zeros((h, w, 3), dtype=np.uint8)
-    cv2.putText(info, "Press [s] to SNAPSHOT all, [q] to QUIT",
-                (20, h//2), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2, cv2.LINE_AA)
+            # Draw a full vertical line (centered, spanning the height of the image)
+            # cv2.line(f, (center_x, 0), (center_x, f.shape[0]), (0, 255, 0), 2)
+            # # Draw a full horizontal line (centered, spanning the width of the image)
+            # cv2.line(f, (0, center_y), (f.shape[1], center_y), (0, 255, 0), 2)
 
+            # Resize frame to match the cell size for grid layout
+            cells.append(cv2.resize(f, (w, h)))
+
+    while len(cells) < 4:
+        cells.append(np.zeros((h, w, 3), dtype=np.uint8))
+
+    # Create the grid layout by combining cells
     top = np.hstack([cells[0], cells[1]])
-    bottom = np.hstack([cells[2], info])
-    mosaic = np.vstack([top, bottom])
-    return mosaic
+    bot = np.hstack([cells[2], cells[3]])
+    grid = np.vstack([top, bot])
 
-def timestamp_str():
-    # contoh: 20251008_093012_123
-    now = datetime.now()
-    return now.strftime("%Y%m%d_%H%M%S_") + f"{int(now.microsecond/1000):03d}"
+    if recording:
+        cv2.putText(grid, "REC",
+                    (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2, cv2.LINE_AA)
+        # red dot will blink
+        t = int(time.time() * 2) % 2  # blink
+        if t == 1:
+            cv2.circle(grid, (90, 22), 8, (0, 0, 255), -1)
+
+    return grid
+
+def create_writer(path, w, h, fps, fourcc_str):
+    fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
+    writer = cv2.VideoWriter(path, fourcc, fps, (w, h))
+    if not writer.isOpened():
+        print(f"[REC] ERROR: cannot open writer for {path} with codec {fourcc_str}")
+    return writer
 
 def main():
-    ensure_dir(OUTPUT_DIR)
     backend = pick_backend()
+    SOURCES = discover_cameras(target_count=4, req_w=REQ_W, req_h=REQ_H, max_index=20)
+    readers = []
+    for i, src in enumerate(SOURCES):
+        r = CameraReader(src, f"Cam{i}", REQ_W, REQ_H, backend)
+        if not r.start():
+            print(f"[Cam{i}] Failed to start.")
+        readers.append(r)
 
-    # start workers
-    workers = [CameraWorker(cam_id=i, req_size=REQ_SIZE, backend=backend) for i in CAM_INDEXES]
-    for w in workers:
-        w.start()
+    os.makedirs(VIDEO_DIR, exist_ok=True)
 
-    # tunggu sedikit agar frame pertama muncul
-    time.sleep(0.5)
+    shot_id = 0
+    last_watch = time.time()
 
-    print("[INFO] Tekan 's' untuk snapshot serentak, 'q' untuk keluar.")
-    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    # --- State record ---
+    recording = False
+    writers = [None, None, None, None]
+    out_paths = [None, None, None, None]
 
     try:
         while True:
-            frames = []
-            for idx, w in enumerate(workers):
-                frm, ts, fps = w.get_latest()
-                # overlay kecil untuk identitas kamera & fps
-                if frm is not None:
-                    label = f"Cam{CAM_INDEXES[idx]} | {frm.shape[1]}x{frm.shape[0]} | {fps:4.1f} FPS"
-                    frm = put_text_bottom_left(frm, label)
-                frames.append(frm)
+            frames = [r.get_frame() for r in readers]
 
-            mosaic = make_mosaic(frames, PREVIEW_CELL)
-            cv2.imshow(WINDOW_NAME, mosaic)
+            if SHOW_GRID:
+                grid = make_grid(frames, DISPLAY_CELL, centers= [(1908,1483), (2018,1465), (1908,1483),(1908,1483) ], recording=recording)
+                cv2.imshow(WINDOW_NAME, grid)
+            else:
+                for i, f in enumerate(frames):
+                    if f is not None:
+                        preview = cv2.resize(f, DISPLAY_CELL)
+                        if recording:
+                            cv2.putText(preview, "REC", (10, 30),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2, cv2.LINE_AA)
+                        cv2.imshow(f"Cam{i}", preview)
+
+            # read the recordet
+            if recording:
+                for i, frame in enumerate(frames):
+                    if frame is not None and writers[i] is not None:
+                        writers[i].write(frame)
+
+            now = time.time()
+            if now - last_watch >= 3.0:
+                alive = [(r.name, r.thread.is_alive()) for r in readers if r.thread]
+                print("Watchdog:", ", ".join(f"{n}={'OK' if ok else 'DEAD'}"
+                                             for n, ok in alive))
+                last_watch = now
+
             key = cv2.waitKey(1) & 0xFF
 
-            if key == ord('s'):
-                # snapshot serentak
-                ts = timestamp_str()
-                saved = 0
-                for idx, w in enumerate(workers):
-                    frm, _, _ = w.get_latest()
-                    if frm is None:
-                        print(f"[WARN] Snapshot Cam{CAM_INDEXES[idx]} dilewati (belum ada frame).")
-                        continue
-                    fn = os.path.join(OUTPUT_DIR, f"{ts}_cam{CAM_INDEXES[idx]}.jpg")
-                    cv2.imwrite(fn, frm)
-                    print(f"[SAVE] {fn}")
-                    saved += 1
-                if saved == 0:
-                    print("[WARN] Tidak ada frame yang tersimpan (coba lagi setelah preview muncul).")
-                else:
-                    print(f"[OK] Snapshot serentak ({saved} file).")
-
-            elif key == ord('q'):
+            # --- quit ---
+            if key == ord('q'):
                 break
+
+            # --- snapshot (optional, space) ---
+            if key == ord(' '):
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                snap_dir = "captures"
+                os.makedirs(snap_dir, exist_ok=True)
+                for i, f in enumerate(frames):
+                    if f is not None:
+                        filename = os.path.join(snap_dir, f"cam{i}_{ts}_{shot_id}.jpg")
+                        cv2.imwrite(filename, f)
+                        print(f"[Cam{i}] Saved {filename}")
+                shot_id += 1
+
+            # --- start recording ---
+            if key == ord('r') and not recording:
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                print("[REC] Starting recording...")
+                for i, f in enumerate(frames):
+                    if f is None:
+                        print(f"[REC] Cam{i} no frame yet, will wait and start as frames arrive.")
+                        out_paths[i] = None
+                        writers[i] = None
+                        continue
+                    h, w = f.shape[:2]
+                    # path & writer every camera
+                    fname = f"cam{i}_{ts}{VIDEO_EXT}"
+                    path = os.path.join(VIDEO_DIR, fname)
+                    writer = create_writer(path, w, h, TARGET_FPS, VIDEO_CODEC)
+                    if writer is not None and writer.isOpened():
+                        out_paths[i] = path
+                        writers[i] = writer
+                        print(f"[REC] Cam{i} -> {path} ({w}x{h}@{TARGET_FPS})")
+                    else:
+                        out_paths[i] = None
+                        writers[i] = None
+                        print(f"[REC] Cam{i} writer failed.")
+                recording = True
+
+            # --- stop recording ---
+            if key == ord('s') and recording:
+                print("[REC] Stopping recording...")
+                # close every writer
+                for i, w in enumerate(writers):
+                    if w is not None:
+                        w.release()
+                        writers[i] = None
+
+                for i, p in enumerate(out_paths):
+                    if p:
+                        print(f"[REC] Cam{i} saved: {p}")
+                    out_paths[i] = None
+                recording = False
+
+
+            if recording:
+                for i, (wrt, f) in enumerate(zip(writers, frames)):
+                    if wrt is None and f is not None:
+
+                        h, w = f.shape[:2]
+                        ts = time.strftime("%Y%m%d_%H%M%S")
+                        fname = f"cam{i}_{ts}{VIDEO_EXT}"
+                        path = os.path.join(VIDEO_DIR, fname)
+                        writer = create_writer(path, w, h, TARGET_FPS, VIDEO_CODEC)
+                        if writer is not None and writer.isOpened():
+                            writers[i] = writer
+                            out_paths[i] = path
+                            print(f"[REC] Cam{i} late-start -> {path} ({w}x{h}@{TARGET_FPS})")
+
     finally:
-        for w in workers:
-            w.stop()
-        for w in workers:
-            w.join()
+
+        for w in writers:
+            if w is not None:
+                w.release()
+        for r in readers:
+            r.stop()
         cv2.destroyAllWindows()
-        print("[CLEAN] Selesai.")
 
 if __name__ == "__main__":
     main()
